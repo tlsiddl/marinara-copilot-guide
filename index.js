@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 
 import express from "express";
-import { CopilotClient, RuntimeConnection, defineTool } from "@github/copilot-sdk";
+import { CopilotClient, CopilotRequestHandler, RuntimeConnection, defineTool } from "@github/copilot-sdk";
+import { createHourState, hourHandler, createBook, usageOf } from "./lib/hour-cache.mjs"; // 1시간 캐시 · 청구 숫자
+import { createBaseStore } from "./lib/base-session.mjs"; // 클로드 대화 캐시(예비 방식)
+import { createDirect } from "./lib/direct-shape.mjs"; // 대화를 글마다 진짜 역할로
+import { quotaHandler } from "./lib/quota-route.mjs"; // GET /v1/quota
 import { v4 as uuidv4 } from "uuid";
 import { Command } from "commander";
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from "fs";
-import { homedir } from "os";
+import { readFileSync, writeFileSync, renameSync, mkdirSync, mkdtempSync, rmSync } from "fs";
+import { homedir, tmpdir } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { dirname, join } from "path";
 
@@ -48,11 +52,13 @@ const opts = isMain ? parseOptions() : {};
 const app = express();
 const apiKey = process.env.COPILOT_PROXY_API_KEY;
 if (isMain && (!apiKey || apiKey.length < 32)) throw new Error("COPILOT_PROXY_API_KEY must have at least 32 characters");
+app.get("/cache-state", (req, res) => res.json(BASE_ON ? { ...hour.view(), direct: direct.view() } : { ttl: "5m" })); // 키 없이 열리는 길: 캐시 상태 숫자만(대화 글 · 계정 정보 없음)
 app.use((req, res, next) => {
   if (req.headers.authorization !== "Bearer " + apiKey) return res.status(401).json({error: {message: "Unauthorized"}});
   next();
 });
 app.use(express.json({ limit: "10mb" }));
+
 // This bridge is intended for text chat; never expose agent tools to callers.
 function containsToolRequest(value) {
   if (!value || typeof value !== "object") return false;
@@ -89,16 +95,21 @@ function log(...args) {
 // Errors — always printed to stderr
 const error = writeLog;
 
+// 1시간 캐시: COPILOT_PROXY_HOUR=1(COPILOT_PROXY_BASE=1일 때만)
+const hour = createHourState({ on: process.env.COPILOT_PROXY_HOUR === "1" && process.env.COPILOT_PROXY_BASE === "1", shortMs: (Number(process.env.COPILOT_PROXY_CACHE_MS) || 290000) + 20000, log: (line) => writeLog(line) });
+const book = createBook();
+// 진짜 역할로 보내기: COPILOT_PROXY_DIRECT=1(1시간 캐시가 켜져 있을 때만) · 거절 · 권한 오류 · 경고면 저절로 꺼지고 예비 방식으로
+const direct = createDirect({ on: process.env.COPILOT_PROXY_DIRECT === "1" && hour.on, hour, log: (line) => writeLog(line), shortMs: (Number(process.env.COPILOT_PROXY_CACHE_MS) || 290000) + 20000 });
+
 // Singleton CopilotClient instance
 let copilotClient = null;
 
 async function getCopilotClient() {
   if (!copilotClient) {
-    copilotClient = new CopilotClient(
-      opts.cliPath
-        ? { connection: RuntimeConnection.forStdio({ path: opts.cliPath }) }
-        : {}
-    );
+    copilotClient = new CopilotClient({
+      ...(opts.cliPath ? { connection: RuntimeConnection.forStdio({ path: opts.cliPath }) } : {}),
+      ...(hour.on ? { requestHandler: hourHandler(CopilotRequestHandler, hour, { wants: (id) => !!baseStore?.has(id) || direct.has(id), direct, log: (line) => writeLog(line), onBill: (b) => writeLog(`hour bill nano=${b.nano} 1h=${b.write1h} 5m=${b.write5m} ${b.details.map((d) => d.join(":")).join(" ")}`) }) } : {}),
+    });
     await copilotClient.start();
     log("CopilotClient started");
   }
@@ -258,6 +269,43 @@ async function getAvailableModels() {
   return models;
 }
 
+// Map the requested reasoning effort onto the levels the model supports.
+const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+function resolveEffort(want, supported) {
+  const levels = EFFORTS.filter((l) => (supported || []).includes(l));
+  if (levels.includes(want)) return want;
+  const active = levels.filter((l) => l !== "none");
+  if (want === "none") return active[0];
+  const gap = (l) => Math.abs(EFFORTS.indexOf(l) - EFFORTS.indexOf(want));
+  return active.reduce((best, l) => (!best || gap(l) <= gap(best) ? l : best), undefined);
+}
+async function reasoningExtras(body, modelId) {
+  const want = body.reasoning_effort ?? body.reasoning?.effort;
+  let applied;
+  if (EFFORTS.includes(want)) {
+    try {
+      const model = (await getAvailableModels()).find((m) => m.id === modelId);
+      applied = resolveEffort(want, model?.supportedReasoningEfforts);
+    } catch (err) {
+      error("Reasoning lookup failed:", String(err?.message || err));
+    }
+  }
+  writeLog(`reasoning model=${modelId} requested=${want ?? "(not sent)"} applied=${applied ?? "(model default)"}`);
+  return applied ? { reasoningEffort: applied } : {};
+}
+
+// Drop Copilot's coding-agent instructions for chat; its safety section stays.
+// The chat prompt takes the runtime_instructions slot: removing that section also drops appended content.
+function chatSystemMessage(prompt) {
+  const sections = {};
+  for (const id of ["preamble", "identity", "tone", "tool_efficiency", "environment_context", "code_change_rules",
+    "guidelines", "tool_instructions", "custom_instructions", "last_instructions"]) {
+    sections[id] = { action: "remove" };
+  }
+  sections.runtime_instructions = prompt ? { action: "replace", content: prompt } : { action: "remove" };
+  return { mode: "customize", sections };
+}
+
 // Infer owner from model id
 function inferOwnedBy(modelId) {
   if (modelId.startsWith("gpt-") || modelId.startsWith("o1") || modelId.startsWith("o3") || modelId.startsWith("o4")) return "openai";
@@ -351,6 +399,35 @@ function messagesToPrompt(messages) {
     .join("\n\n");
 }
 
+// 제미나이 · GPT: 대화를 한 덩어리로 합치지 않고 메시지마다 나눠 보냄(앞부분이 같으면 캐시가 이어짐 · 끄기 COPILOT_PROXY_SPLIT=0)
+// 클로드는 뺌: 나누기만 해서는 캐시가 안 이어져 lib/의 방식을 따로 씀
+function messagesToItems(messages) {
+  return messages.map((msg) => {
+    const { images } = extractContent(msg.content);
+    return { prompt: messagesToPrompt([msg]), ...(images.length ? { attachments: images } : {}) };
+  });
+}
+function splitsTurn(modelId, messages) {
+  return process.env.COPILOT_PROXY_SPLIT !== "0" && /^(gemini|gpt)-/i.test(modelId || "") && messages.length > 1;
+}
+async function sendTurn(session, messages, fallback, modelId) {
+  if (!splitsTurn(modelId, messages)) return session.send(fallback);
+  const items = messagesToItems(messages);
+  return session.rpc.sendMessages({ messages: items });
+}
+
+// 밑동 세션(lib/base-session.mjs) · COPILOT_PROXY_BASE=1 · 클로드이고 도구가 없을 때만
+const BASE_ON = process.env.COPILOT_PROXY_BASE === "1";
+process.umask(0o077); // 세션 파일에 대화 글이 남으므로 나만 읽게
+const baseStore = BASE_ON ? createBaseStore({
+  log: (line) => writeLog(line),
+  ledgerPath: join(homedir(), ".copilot", "proxy-base-sessions.json"),
+  idleMs: Number(process.env.COPILOT_PROXY_BASE_IDLE_MS) || 600000,
+  cacheMs: Number(process.env.COPILOT_PROXY_CACHE_MS) || 290000,
+  hour,
+  onUsage: (d) => book.add(usageOf(d)),
+}) : null;
+
 // Gather image attachments across a messages array for a single send call.
 function collectImages(messages) {
   const images = [];
@@ -401,15 +478,21 @@ function watchClientDisconnect(res, session, fail) {
 // call's snapshot is the correct per-response figure and, unlike max(), it
 // reflects context shrinkage after compaction.
 function trackUsage(session) {
-  const usage = { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cachedTokens: 0 };
+  const usage = { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, nano: 0 };
   session.on("assistant.usage", (event) => {
     const d = event.data;
     // Ignore empty/no-op events so a trailing zero report can't clobber a real one.
     if (!d.inputTokens && !d.outputTokens) return;
+    const one = usageOf(d);
+    book.add(one);
+    usage.nano += one.nano || 0;
+    usage.model = one.model;
+    usage.expires = d.cacheExpiresAt || null;
     usage.inputTokens = d.inputTokens ?? 0;
     usage.outputTokens = d.outputTokens ?? 0;
     usage.reasoningTokens = d.reasoningTokens ?? 0;
     usage.cachedTokens = d.cacheReadTokens ?? 0;
+    usage.cacheWriteTokens = d.cacheWriteTokens ?? 0;
   });
   return usage;
 }
@@ -420,8 +503,9 @@ function buildChatUsage(u) {
     prompt_tokens: u.inputTokens,
     completion_tokens: u.outputTokens,
     total_tokens: u.inputTokens + u.outputTokens,
-    prompt_tokens_details: { cached_tokens: u.cachedTokens },
+    prompt_tokens_details: { cached_tokens: u.cachedTokens, ...(u.cacheWriteTokens > 0 ? { cache_write_tokens: u.cacheWriteTokens } : {}) },
     completion_tokens_details: { reasoning_tokens: u.reasoningTokens },
+    ...(u.base ? { copilot_base: u.base } : {}), // 밑동을 만들거나 늘린 요청의 토큰(따로)
   };
 }
 
@@ -528,6 +612,7 @@ function originalToolName(nameMap, name) {
 function toolSessionExtras(sdkTools) {
   return sdkTools.length ? { tools: sdkTools, availableTools: ["custom:*"] } : {};
 }
+
 
 // Collect the trailing block of tool-result messages (those after the last
 // non-tool message). These correspond to the pending external tool calls from
@@ -779,9 +864,22 @@ function streamChatTurn(session, res, sessionId, model, { includeUsage, usage, b
 
     const detachClose = watchClientDisconnect(res, session, fail);
 
+    const thought = new Set();
     session.on((event) => {
       try {
         switch (event.type) {
+          case "assistant.reasoning_delta":
+          case "assistant.reasoning": {
+            const { reasoningId, deltaContent, content } = event.data;
+            const text = deltaContent ?? (thought.has(reasoningId) ? "" : content);
+            if (event.agentId || !text) break;
+            thought.add(reasoningId);
+            res.write(`data: ${JSON.stringify({
+              id: chunkId, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model,
+              choices: [{ index: 0, delta: { role: "assistant", reasoning_content: text }, finish_reason: null }],
+            })}\n\n`);
+            break;
+          }
           case "assistant.message_delta":
             fullContent += event.data.deltaContent;
             res.write(toOpenAIStreamChunk(event.data.deltaContent, model, isFirst, false, chunkId));
@@ -1207,6 +1305,8 @@ app.post("/v1/chat/completions", async (req, res) => {
     const resume = resolveResume(messages);
     if (resume) {
       const session = await client.resumeSession(resume.sessionId, {
+        systemMessage: chatSystemMessage(extractSystemMessage(messages)),
+        disabledMcpServers: ["github-mcp-server"],
         model: selectedModel,
         streaming: stream,
         onPermissionRequest: async () => ({ kind: "denied-by-rules" }),
@@ -1257,8 +1357,10 @@ app.post("/v1/chat/completions", async (req, res) => {
       model: selectedModel,
       streaming: stream,
       onPermissionRequest: async () => ({ kind: "denied-by-rules" }),
-      availableTools: [],
+        availableTools: [],
       infiniteSessions: { enabled: false },
+      disabledMcpServers: ["github-mcp-server"],
+      ...(await reasoningExtras(req.body, selectedModel)),
     };
 
     // When tools are present, register them and hide built-ins so the client
@@ -1269,9 +1371,7 @@ app.post("/v1/chat/completions", async (req, res) => {
 
     // Extract and set system message if present
     const systemMessage = extractSystemMessage(messages);
-    if (systemMessage) {
-      sessionConfig.systemMessage = { content: systemMessage };
-    }
+    sessionConfig.systemMessage = chatSystemMessage(systemMessage);
 
     // Forward supported model parameters when provided
     if (temperature !== undefined) {
@@ -1288,13 +1388,31 @@ app.post("/v1/chat/completions", async (req, res) => {
     }
 
     // Create session
-    const session = await client.createSession(sessionConfig);
-    trackProxySession(session.sessionId);
+    const nonSystemMessages = messages.filter((m) => m.role !== "system");
+    const dplan = direct.on && hour.on && !hasTools && selectedModel.startsWith("claude-") ? direct.plan(nonSystemMessages, sessionConfig) : null;
+    const based = !dplan && baseStore && !hasTools && selectedModel.startsWith("claude-")
+      ? await baseStore.begin(client, { ...sessionConfig, streaming: true }, messagesToItems(nonSystemMessages))
+      : null;
+    if (based?.skip || dplan?.skip) { // 예열 요청: 캐시만 데웠거나 데울 것이 없음 → 「.」과 숫자만
+      const w = based?.warmed || { in: 0, read: 0, write: 0, out: 0 };
+      const warmUsage = { inputTokens: w.in, outputTokens: w.out, reasoningTokens: 0, cachedTokens: w.read, cacheWriteTokens: w.write };
+      if (!stream) return res.json(toOpenAIResponse(".", selectedModel, warmUsage));
+      res.setHeader("Content-Type", "text/event-stream");
+      const id = `chatcmpl-${uuidv4()}`;
+      res.write(toOpenAIStreamChunk(".", selectedModel, true, false, id));
+      res.write(toOpenAIStreamChunk("", selectedModel, false, true, id));
+      if (stream_options?.include_usage) res.write(toOpenAIUsageChunk(selectedModel, warmUsage, id));
+      return res.end("data: [DONE]\n\n");
+    }
+    const session = based ? based.session : await client.createSession(sessionConfig);
+    if (dplan) direct.put(session.sessionId, dplan.messages); // 이 세션의 첫 요청 본문만 글마다 진짜 역할로 바꿔 보냄(lib/hour-cache.mjs)
+    if (!based && hasTools) trackProxySession(session.sessionId);
     const usage = trackUsage(session);
+    if (based?.usage.calls) usage.base = based.usage;
+    let turnDone = false;
 
     try {
       // Filter out system messages and convert remaining to prompt
-      const nonSystemMessages = messages.filter((m) => m.role !== "system");
       const prompt = messagesToPrompt(nonSystemMessages);
       const attachments = collectImages(nonSystemMessages);
       const sendOptions = attachments.length ? { prompt, attachments } : { prompt };
@@ -1311,28 +1429,49 @@ app.post("/v1/chat/completions", async (req, res) => {
           usage,
           nameMap,
         });
-        await session.send(sendOptions);
+        turnPromise.catch(() => {}); // 보내는 중에 끊겨도 안 잡힌 거절로 안 남게
+        await (based ? based.send() : sendTurn(session, nonSystemMessages, sendOptions, selectedModel));
         await turnPromise;
+        turnDone = true;
         res.end();
       } else if (hasTools) {
         // Non-streaming, tools registered: drive events so we can intercept the
         // model's tool calls (the turn suspends with no session.idle).
         const outcomePromise = waitForTurnOutcome(session, { nameMap });
-        await session.send(sendOptions);
+        await sendTurn(session, nonSystemMessages, sendOptions, selectedModel);
         const outcome = await outcomePromise;
         const response = buildChatOutcome(outcome, session.sessionId, selectedModel, usage);
         log("POST /v1/chat/completions (tools) response:", response);
         res.json(response);
       } else {
         // Non-streaming response
-        const result = await session.sendAndWait(sendOptions);
-        const content = result?.data?.content || "";
+        let content;
+        if (based || splitsTurn(selectedModel, nonSystemMessages)) {
+          const outcomePromise = waitForTurnOutcome(session, { nameMap });
+          await (based ? based.send() : sendTurn(session, nonSystemMessages, sendOptions, selectedModel));
+          content = (await outcomePromise).content || "";
+          turnDone = true;
+        } else {
+          const result = await session.sendAndWait(sendOptions);
+          content = result?.data?.content || "";
+        }
         const response = toOpenAIResponse(content, selectedModel, usage);
         log("POST /v1/chat/completions response:", response);
         res.json(response);
       }
     } finally {
-      await session.disconnect();
+      if (/^claude/.test(selectedModel) && usage.inputTokens) {
+        const b = usage.base;
+        book.turn({ model: selectedModel, in: usage.inputTokens, read: usage.cachedTokens, write: usage.cacheWriteTokens, out: usage.outputTokens, nano: usage.nano || null, hour: (!!based || !!dplan) && hour.on, ...(b ? { base: { in: b.in, read: b.read, write: b.write, out: b.out, nano: b.nano || null } } : {}) });
+        writeLog(`turn in=${usage.inputTokens} read=${usage.cachedTokens} write=${usage.cacheWriteTokens} out=${usage.outputTokens} nano=${usage.nano} expires=${usage.expires || "-"}${b ? ` base read=${b.read} write=${b.write} nano=${b.nano}` : ""}${dplan ? " direct" : ""}`);
+      }
+      if (dplan) { direct.end(dplan, usage); direct.drop(session.sessionId); }
+      if (based) await based.end(turnDone);
+      else {
+        await session.disconnect();
+        // 도구 없는 턴은 이어 갈 일이 없음 → 대화 글이 든 세션 파일을 바로 지움
+        if (!hasTools) client.deleteSession(session.sessionId).catch((err) => error("session delete failed:", err.message));
+      }
     }
   } catch (err) {
     if (err instanceof ClientDisconnectError) {
@@ -1437,7 +1576,7 @@ app.post("/v1/responses", async (req, res) => {
       model: selectedModel,
       streaming: stream,
       onPermissionRequest: async () => ({ kind: "denied-by-rules" }),
-      availableTools: [],
+        availableTools: [],
       infiniteSessions: { enabled: false },
     };
 
@@ -1688,6 +1827,16 @@ app.get("/v1/models/:model", async (req, res) => {
   }
 });
 
+// GET /v1/quota - premium request usage (numbers and dates only)
+// SDK 엔진은 로그인 정보를 ~/.cache/copilot에 적어 두고 다시 써서 숫자가 멈춤 → 새로 받는 쪽만 빈 캐시 폴더
+function freshQuotaClient() {
+  const dir = mkdtempSync(join(tmpdir(), "quota-"));
+  const client = new CopilotClient({ env: { ...process.env, XDG_CACHE_HOME: dir }, ...(opts.cliPath ? { connection: RuntimeConnection.forStdio({ path: opts.cliPath }) } : {}) });
+  const wipe = () => rmSync(dir, { recursive: true, force: true });
+  return { start: () => client.start(), get rpc() { return client.rpc; }, stop: () => client.stop().finally(wipe), forceStop: () => { client.forceStop?.(); wipe(); } };
+}
+app.get("/v1/quota", quotaHandler(getCopilotClient, { fresh: freshQuotaClient, extra: () => ({ claude_cache: BASE_ON ? { ...hour.view(), direct: direct.view() } : null, ...book.view() }) })); // 5분마다 새로 받기
+
 // Health check endpoint
 app.get("/health", (req, res) => {
   res.json({ status: "ok" });
@@ -1764,6 +1913,11 @@ if (isMain) {
       });
 
       startSessionGC();
+      if (baseStore) {
+        const left = await baseStore.cleanup(await getCopilotClient()).catch((err) => `failed ${err.message}`);
+        writeLog(`base sessions on, leftovers removed=${left}`);
+        setInterval(() => { direct.sweep(); baseStore.sweep().catch((err) => error("base sweep failed:", err.message)); }, 20000).unref();
+      }
     })();
   }
 }

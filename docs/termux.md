@@ -41,7 +41,7 @@ npm --version
 
 ```sh
 cd "$HOME"
-git clone https://github.com/tlsiddl/marinara-copilot-guide.git
+git clone -b copilot-cache-1h https://github.com/tlsiddl/marinara-copilot-guide.git
 cd marinara-copilot-guide
 npm ci
 ./node_modules/.bin/copilot login
@@ -57,6 +57,7 @@ npm ci
 read -r -s -p '프록시 API 키 (32자 이상): ' COPILOT_PROXY_API_KEY; echo
 export COPILOT_PROXY_API_KEY
 [ "${#COPILOT_PROXY_API_KEY}" -ge 32 ] || { echo '키가 너무 짧습니다'; unset COPILOT_PROXY_API_KEY; }
+export COPILOT_PROXY_BASE=1 COPILOT_PROXY_HOUR=1 COPILOT_PROXY_DIRECT=1 # 클로드 대화 캐시 (이 환경에서는 아직 확인하지 못했습니다)
 [ -n "$COPILOT_PROXY_API_KEY" ] && node index.js --list
 [ -n "$COPILOT_PROXY_API_KEY" ] && node index.js -m auto --session-ttl 0
 ```

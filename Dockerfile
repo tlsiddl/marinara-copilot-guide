@@ -4,6 +4,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY index.js ./
+COPY lib ./lib
 ENV HOME=/home/copilot
 RUN mkdir -p /home/copilot/.copilot && chown -R node:node /home/copilot
 USER node
